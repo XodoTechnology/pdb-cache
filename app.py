@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 
 from django.core import serializers
 from django.core.exceptions import FieldError
-from django.db import connection
+from django.db import close_old_connections, connection, connections
 from flask import Flask, Response, jsonify, request
 from peeringdb import get_backend, resource
 from peeringdb._update import Updater
@@ -137,6 +137,12 @@ if DB_CONFIG["engine"] == "cockroachdb":
     _pdb_load.database_settings = _database_settings
 
 pdb = Client(cfg=PDB_CONFIG)
+
+# Each thread keeps its own connection. Recycle it after a few minutes and test
+# it before reuse, so one dropped by a proxy timeout or a database restart is
+# replaced. Only takes effect together with the close_old_connections() calls
+# below: Django makes those from its own request signals, which Flask never sends.
+connections.settings["default"].update(CONN_MAX_AGE=300, CONN_HEALTH_CHECKS=True)
 
 if DB_CONFIG["engine"] != "sqlite3":
     # django_peeringdb only knows sqlite/mysql unique-violation messages;
@@ -274,6 +280,7 @@ class SyncManager:
     def scheduler_loop(self):
         while True:
             try:
+                close_old_connections()
                 if not self.running:
                     due_sync = self._pending or time.time() >= self.next_sync
                     due_check = (
@@ -306,6 +313,16 @@ sched = threading.Thread(
     target=sync_mgr.scheduler_loop, name="sync-scheduler", daemon=True
 )
 sched.start()
+
+
+@app.before_request
+def _recycle_db_connection():
+    close_old_connections()
+
+
+@app.teardown_request
+def _drop_broken_db_connection(exc):
+    close_old_connections()
 
 
 def _concrete(model):
